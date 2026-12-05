@@ -47,12 +47,20 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
-    if text.startswith("0x"):
-        text = text[2:]
+    # The contract admits only lowercase hexadecimal, with no "0x" prefix and
+    # no case folding: an uppercase digit is a different (rejected) encoding.
+    text = _text(value, limit)
     if not text or not HEX_PATTERN.fullmatch(text):
         raise ValueError(ERROR)
     return text
+
+
+def _domain_match(name, domain):
+    """True when ``name`` is exactly ``domain`` or one of its labels."""
+    domain = domain.lstrip(".")
+    if not domain:
+        return False
+    return name == domain or name.endswith("." + domain)
 
 
 def _utc(value):
@@ -151,7 +159,7 @@ def build_transcript(messages):
     buffer = bytearray()
     for message in messages:
         raw = _text(message, MAX_RECORD).encode("ascii")
-        buffer += len(raw).to_bytes(2, "big")
+        buffer += len(raw).to_bytes(4, "big")
         buffer += raw
     return hashlib.sha256(bytes(buffer)).hexdigest()
 
@@ -169,8 +177,10 @@ def verify_certificate_chain(certificates, anchors, now):
         if not isinstance(item, dict):
             result["reason"] = "chain_broken"
             return result
+    # Head-to-tail linkage: the issuer named by one segment is the subject of
+    # the next segment closer to the trust anchor.
     for left, right in zip(certificates[:-1], certificates[1:]):
-        if left["subject"] != right["issuer"]:
+        if left["issuer"] != right["subject"]:
             result["reason"] = "chain_broken"
             return result
     if not isinstance(anchors, dict) or certificates[-1]["issuer"] not in anchors:
@@ -178,10 +188,11 @@ def verify_certificate_chain(certificates, anchors, now):
         return result
     moment = _utc(now)
     for item in certificates:
+        # Validity window is left-closed, right-open: [not_before, not_after).
         if moment < item["not_before"]:
             result["reason"] = "cert_not_yet_valid"
             return result
-        if moment > item["not_after"]:
+        if moment >= item["not_after"]:
             result["reason"] = "cert_expired"
             return result
     leaf = certificates[0]
@@ -196,26 +207,30 @@ def verify_certificate_verify(record, transcript, leaf):
     """Check the algorithm allowlist and the signature over the transcript."""
     body = _text(record, 512)
     alg, _, signature = body.partition("|")
-    if not alg:
+    if not alg or alg not in SIGALGS:
         raise ValueError(ERROR)
     signature = _hex(signature, 200)
+    # Fixed width: the encoded signature is exactly one SHA-256 digest.
     if len(signature) != 64:
         raise ValueError(ERROR)
     if not isinstance(leaf, dict) or not isinstance(leaf.get("der"), str):
         raise ValueError(ERROR)
-    expected = hmac.new(
-        bytes.fromhex(leaf["der"]),
-        bytes.fromhex(transcript),
-        hashlib.sha256,
-    ).digest()
-    if not hmac.compare_digest(bytes.fromhex(signature)[:16], expected[:16]):
+    try:
+        provided = bytes.fromhex(signature)
+        transcript_digest = bytes.fromhex(transcript)
+        leaf_key = bytes.fromhex(leaf["der"])
+    except ValueError as exc:
+        raise ValueError(ERROR) from exc
+    expected = hmac.new(leaf_key, transcript_digest, hashlib.sha256).digest()
+    # Full, fixed-width, constant-time byte comparison of the whole signature.
+    if len(provided) != len(expected) or not hmac.compare_digest(provided, expected):
         raise ValueError(ERROR)
     return {"state": "ok", "reason": "", "alg": alg, "signature": signature}
 
 
 def canonical_identity(leaf):
     """Render the audited client identity in its declared order."""
-    names = ",".join(sorted(leaf["sans"])) if leaf["sans"] else "-"
+    names = ",".join(leaf["sans"]) if leaf["sans"] else "-"
     return "%s|%s|%s" % (leaf["subject"], leaf["issuer"], names)
 
 
@@ -223,11 +238,12 @@ def evaluate_policy(hello, leaf, policy):
     """Bind server name, protocol, authority and names to the policy."""
     result = {"state": "rejected", "reason": "", "alpn": ""}
     suffixes = tuple(policy.get("sni_suffixes") or ())
-    if not any(hello["sni"].endswith(item) for item in suffixes):
+    if not any(_domain_match(hello["sni"], item) for item in suffixes):
         result["reason"] = "sni_not_permitted"
         return result
     required = policy.get("required_alpn")
-    if not hello["alpn"] or required not in hello["alpn"]:
+    # Negotiation hits only when the required protocol is the first offer.
+    if not hello["alpn"] or hello["alpn"][0] != required:
         result["reason"] = "alpn_mismatch"
         return result
     authorities = tuple(policy.get("allowed_issuers") or ())
@@ -237,7 +253,7 @@ def evaluate_policy(hello, leaf, policy):
     domains = tuple(policy.get("san_domains") or ())
     if leaf["sans"]:
         allowed = any(
-            name == item or name.endswith("." + item)
+            _domain_match(name, item)
             for name in leaf["sans"]
             for item in domains
         )
@@ -252,7 +268,9 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # The refusal lands inside ``stage``, so the audit trail records every
+    # stage walked up to and including the one that stopped the walk.
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["identity"] = ""
     result["alpn"] = ""
     result["subject"] = ""
